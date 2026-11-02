@@ -1,0 +1,435 @@
+name: dbt Build (Manual)
+run-name: dbt build — ${{ inputs.deploy_env }} / ${{ inputs.model_mart }} by ${{ github.actor }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_env:
+        description: Target Snowflake / runner environment
+        type: choice
+        required: true
+        options:
+          - dev
+          - preprod
+          - prod
+        default: dev
+
+      model_mart:
+        description: Mart folder to build (used when custom selector is empty)
+        type: choice
+        required: true
+        options:
+          - analytics
+          - auditpro
+          - hex
+          - ppo_invoicing
+          - strategy_planning
+        default: analytics
+
+      model_selector:
+        description: >-
+          Optional custom dbt selector (overrides mart dropdown).
+          Examples: path:models/marts/analytics/foo, tag:nightly, marts.analytics+
+        required: false
+        type: string
+        default: ""
+
+      confirm_run:
+        description: Confirm dbt build execution
+        type: choice
+        required: true
+        options:
+          - "No — cancel run"
+          - "Yes — run dbt build"
+        default: "No — cancel run"
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_DIR: transformation
+  DBT_SNOWFLAKE_VERSION: "1.10.8"
+  DBT_BUILD_EXCLUDE: "path:analyses"
+  SNOWFLAKE_ROLE: CTS_OPS
+
+concurrency:
+  group: dbt-build-${{ inputs.deploy_env }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require explicit confirmation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ inputs.confirm_run }}" != "Yes — run dbt build" ]; then
+            echo "Run cancelled — confirmation was not provided."
+            echo "Re-run the workflow and select 'Yes — run dbt build' to proceed."
+            exit 1
+          fi
+
+          MODEL_SELECTOR="${{ inputs.model_selector }}"
+          MODEL_MART="${{ inputs.model_mart }}"
+
+          if [ -n "${MODEL_SELECTOR}" ]; then
+            RESOLVED_SELECT="${MODEL_SELECTOR}"
+          else
+            RESOLVED_SELECT="path:models/marts/${MODEL_MART}"
+          fi
+
+          echo "Deploy environment: ${{ inputs.deploy_env }}"
+          echo "Snowflake role: CTS_OPS"
+          echo "dbt --select ${RESOLVED_SELECT}"
+
+  dbt-build:
+    name: dbt build (${{ inputs.deploy_env }})
+    needs: validate
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - ${{ (github.event_name == 'workflow_dispatch' && inputs.target_env || 'preprod') != 'dev' && 'prod' || 'dev' }}
+    timeout-minutes: 120
+    environment: ${{ inputs.deploy_env }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve dbt model selector
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MODEL_SELECTOR="${{ inputs.model_selector }}"
+          MODEL_MART="${{ inputs.model_mart }}"
+
+          if [ -n "${MODEL_SELECTOR}" ]; then
+            RESOLVED_SELECT="${MODEL_SELECTOR}"
+          else
+            RESOLVED_SELECT="path:models/marts/${MODEL_MART}"
+          fi
+
+          echo "DBT_SELECT=${RESOLVED_SELECT}" >> "$GITHUB_ENV"
+          echo "Using dbt selector: ${RESOLVED_SELECT}"
+
+      - name: Configure runner environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Runner user: $(whoami) (uid=$(id -u))"
+          echo "Runner name: ${RUNNER_NAME:-unknown}"
+          echo "Hostname: $(hostname)"
+          echo "DEPLOY_ENV=${{ inputs.deploy_env }}"
+          echo "HOME=${HOME}"
+          echo "RUNNER_TEMP=${RUNNER_TEMP}"
+
+          PIP_TMP="${RUNNER_TEMP}/pip-tmp"
+          mkdir -p "${PIP_TMP}"
+          {
+            echo "TMPDIR=${PIP_TMP}"
+            echo "TEMP=${PIP_TMP}"
+            echo "TMP=${PIP_TMP}"
+            echo "PIP_CACHE_DIR=${PIP_TMP}"
+          } >> "$GITHUB_ENV"
+
+          DBT_PROFILES="${HOME}/.dbt"
+          mkdir -p "${DBT_PROFILES}"
+          echo "DBT_PROFILES_DIR=${DBT_PROFILES}" >> "$GITHUB_ENV"
+
+          python_version_ok() {
+            "$1" --version 2>&1 | grep -qE 'Python 3\.(1[1-9]|[2-9][0-9])'
+          }
+
+          resolve_python() {
+            local candidate="${1:-}" resolved
+            [ -n "${candidate}" ] || return 1
+            if [[ "${candidate}" == */* ]]; then
+              resolved="${candidate}"
+            else
+              resolved="$(command -v "${candidate}" 2>/dev/null || true)"
+            fi
+            [ -n "${resolved}" ] && [ -x "${resolved}" ] || return 1
+            echo "${resolved}"
+          }
+
+          find_python_311() {
+            local candidate resolved
+            for candidate in "$@"; do
+              resolved="$(resolve_python "${candidate}")" || continue
+              python_version_ok "${resolved}" || continue
+              echo "${resolved}"
+              return 0
+            done
+            return 1
+          }
+
+          DBT_PYTHON=""
+          if DBT_PYTHON="$(find_python_311 /opt/dbt-venv/bin/python)"; then
+            echo "Using /opt/dbt-venv: ${DBT_PYTHON}"
+          elif DBT_PYTHON="$(find_python_311 python3.11 python3.12 python3.13 /usr/bin/python3.11)"; then
+            echo "Found system Python: ${DBT_PYTHON}"
+            DBT_VENV="${RUNNER_TEMP}/dbt-venv"
+            if [ ! -x "${DBT_VENV}/bin/python" ]; then
+              echo "Creating dbt venv at ${DBT_VENV}..."
+              "${DBT_PYTHON}" -m venv "${DBT_VENV}"
+            fi
+            DBT_PYTHON="${DBT_VENV}/bin/python"
+          else
+            echo "ERROR: Python 3.11+ not found for user $(whoami)"
+            exit 1
+          fi
+
+          "${DBT_PYTHON}" -m pip install --upgrade pip setuptools wheel
+          "${DBT_PYTHON}" -m pip install "dbt-snowflake==${DBT_SNOWFLAKE_VERSION}"
+
+          {
+            echo "DBT_PYTHON=${DBT_PYTHON}"
+            echo "PATH=$(dirname "${DBT_PYTHON}"):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          } >> "$GITHUB_ENV"
+
+          "${DBT_PYTHON}" --version
+
+      - name: Resolve deployment environment
+        shell: bash
+        env:
+          SNOWFLAKE_PRIVATE_KEY_DEV: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_DEV }}
+          SNOWFLAKE_PRIVATE_KEY_PROD: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PROD }}
+        run: |
+          set -euo pipefail
+
+          DEPLOY_ENV="${{ inputs.deploy_env }}"
+          SNOWFLAKE_ROLE="CTS_OPS"
+
+          case "${DEPLOY_ENV}" in
+            dev)
+              ACCOUNT_RAW="${{ secrets.DBT_SNOWFLAKE_ACCOUNT_DEV }}"
+              SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_DEV:-}"
+              DBT_TARGET="dev"
+              SNOWFLAKE_DATABASE="DATAWAREHOUSE_CTS"
+              SNOWFLAKE_SCHEMA="ANALYTICS"
+              SNOWFLAKE_WAREHOUSE="WH_TAG_M"
+              ;;
+            preprod)
+              ACCOUNT_RAW="${{ secrets.DBT_SNOWFLAKE_ACCOUNT_PROD }}"
+              SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_PROD:-}"
+              DBT_TARGET="preprod"
+              SNOWFLAKE_DATABASE="DATAWAREHOUSE_CTS_PREPROD"
+              SNOWFLAKE_SCHEMA="ANALYTICS"
+              SNOWFLAKE_WAREHOUSE="WH_TAG_M"
+              ;;
+            prod)
+              ACCOUNT_RAW="${{ secrets.DBT_SNOWFLAKE_ACCOUNT_PROD }}"
+              SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_PROD:-}"
+              DBT_TARGET="prod"
+              SNOWFLAKE_DATABASE="DATAWAREHOUSE_CTS"
+              SNOWFLAKE_SCHEMA="ANALYTICS"
+              SNOWFLAKE_WAREHOUSE="WH_TAG_L"
+              ;;
+            *)
+              echo "ERROR: unsupported deploy_env=${DEPLOY_ENV}"
+              exit 1
+              ;;
+          esac
+
+          if [ -z "${ACCOUNT_RAW:-}" ]; then
+            echo "ERROR: Snowflake account secret is not set for ${DEPLOY_ENV}"
+            exit 1
+          fi
+
+          if [ -z "${SNOWFLAKE_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: Snowflake private key secret is not set for ${DEPLOY_ENV}"
+            exit 1
+          fi
+
+          ACCOUNT="${ACCOUNT_RAW#https://}"
+          ACCOUNT="${ACCOUNT#http://}"
+          ACCOUNT="${ACCOUNT%%/*}"
+
+          if [[ "${ACCOUNT}" == *".snowflakecomputing.com"* ]]; then
+            SNOWFLAKE_HOST="${ACCOUNT}"
+            SNOWFLAKE_ACCOUNT="${ACCOUNT%.snowflakecomputing.com}"
+          else
+            SNOWFLAKE_ACCOUNT="${ACCOUNT}"
+            SNOWFLAKE_HOST="${ACCOUNT}.snowflakecomputing.com"
+          fi
+
+          {
+            echo "DEPLOY_ENV=${DEPLOY_ENV}"
+            echo "DBT_TARGET=${DBT_TARGET}"
+            echo "SNOWFLAKE_ACCOUNT=${SNOWFLAKE_ACCOUNT}"
+            echo "SNOWFLAKE_HOST=${SNOWFLAKE_HOST}"
+            echo "SNOWFLAKE_DATABASE=${SNOWFLAKE_DATABASE}"
+            echo "SNOWFLAKE_SCHEMA=${SNOWFLAKE_SCHEMA}"
+            echo "SNOWFLAKE_ROLE=${SNOWFLAKE_ROLE}"
+            echo "SNOWFLAKE_WAREHOUSE=${SNOWFLAKE_WAREHOUSE}"
+          } >> "$GITHUB_ENV"
+
+          echo "Resolved ${DEPLOY_ENV}: account=${SNOWFLAKE_ACCOUNT}, role=${SNOWFLAKE_ROLE}, db=${SNOWFLAKE_DATABASE}"
+
+      - name: Prepare Snowflake private key file
+        shell: bash
+        env:
+          SNOWFLAKE_PRIVATE_KEY_DEV: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_DEV }}
+          SNOWFLAKE_PRIVATE_KEY_PROD: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PROD }}
+        run: |
+          set -euo pipefail
+
+          case "${{ inputs.deploy_env }}" in
+            dev) SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_DEV:-}" ;;
+            preprod|prod) SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_PROD:-}" ;;
+          esac
+
+          if [ -z "${SNOWFLAKE_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: Private key secret is not set for ${{ inputs.deploy_env }}"
+            exit 1
+          fi
+
+          KEY_DIR="$RUNNER_TEMP/snowflake"
+          mkdir -p "$KEY_DIR"
+          KEY_FILE="$KEY_DIR/rsa_key.p8"
+          KEY_RAW="$KEY_DIR/rsa_key.raw"
+          KEY_CLEAN="$KEY_DIR/rsa_key.clean"
+
+          printf '%b' "${SNOWFLAKE_PRIVATE_KEY}" > "$KEY_RAW"
+          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV SNOWFLAKE_PRIVATE_KEY_PROD
+
+          "$DBT_PYTHON" - "$KEY_RAW" "$KEY_CLEAN" <<'PY'
+          import re, sys, textwrap
+
+          raw = open(sys.argv[1]).read().strip()
+          if "\\n" in raw and raw.count("\n") <= 2:
+              raw = raw.replace("\\n", "\n")
+
+          if "ENCRYPTED PRIVATE KEY" in raw:
+              print("ERROR: Encrypted private keys are not supported.", file=sys.stderr)
+              sys.exit(1)
+
+          begin = re.search(r"-----BEGIN ([A-Z0-9 ]+)-----", raw)
+          end = re.search(r"-----END ([A-Z0-9 ]+)-----", raw)
+          if not begin or not end:
+              print("ERROR: Missing PEM BEGIN/END markers", file=sys.stderr)
+              sys.exit(1)
+
+          label = begin.group(1)
+          body = raw[begin.end():end.start()]
+          body = re.sub(r"[^A-Za-z0-9+/=]", "", body)
+          if len(body) < 100:
+              print(f"ERROR: PEM body too short ({len(body)} chars)", file=sys.stderr)
+              sys.exit(1)
+
+          pem = (
+              f"-----BEGIN {label}-----\n"
+              + "\n".join(textwrap.wrap(body, 64))
+              + f"\n-----END {label}-----\n"
+          )
+          open(sys.argv[2], "w").write(pem)
+          PY
+
+          if grep -q 'BEGIN RSA PRIVATE KEY' "$KEY_CLEAN"; then
+            openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt \
+              -in "$KEY_CLEAN" -out "$KEY_FILE"
+          elif grep -q 'BEGIN PRIVATE KEY' "$KEY_CLEAN"; then
+            cp "$KEY_CLEAN" "$KEY_FILE"
+          else
+            echo "ERROR: Unrecognized private key format"
+            exit 1
+          fi
+
+          if ! openssl pkey -in "$KEY_FILE" -noout 2>"$KEY_DIR/openssl.err"; then
+            echo "ERROR: Private key failed OpenSSL validation"
+            sed 's/^/  /' "$KEY_DIR/openssl.err" || true
+            exit 1
+          fi
+
+          chmod 600 "$KEY_FILE"
+          rm -f "$KEY_RAW" "$KEY_CLEAN" "$KEY_DIR/openssl.err"
+          echo "SNOWFLAKE_PRIVATE_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
+
+      - name: Create dbt profile
+        shell: bash
+        env:
+          DBT_SNOWFLAKE_USER: ${{ secrets.DBT_SNOWFLAKE_USER }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DBT_PROFILES_DIR"
+
+          "$DBT_PYTHON" - <<'PY'
+          import os
+
+          target = os.environ["DBT_TARGET"]
+          profile = f"""transformation:
+            target: {target}
+            outputs:
+              {target}:
+                type: snowflake
+                account: "{os.environ["SNOWFLAKE_ACCOUNT"]}"
+                user: "{os.environ["DBT_SNOWFLAKE_USER"]}"
+                role: {os.environ["SNOWFLAKE_ROLE"]}
+                database: {os.environ["SNOWFLAKE_DATABASE"]}
+                warehouse: {os.environ["SNOWFLAKE_WAREHOUSE"]}
+                schema: {os.environ["SNOWFLAKE_SCHEMA"]}
+                authenticator: snowflake_jwt
+                private_key_path: "{os.environ["SNOWFLAKE_PRIVATE_KEY_PATH"]}"
+                threads: 6
+                client_session_keep_alive: false
+          """
+
+          path = os.path.join(os.environ["DBT_PROFILES_DIR"], "profiles.yml")
+          with open(path, "w", encoding="utf-8") as fh:
+              fh.write(profile)
+          print(f"Wrote dbt profile to {path}")
+          print(f"Target: {target}, role: {os.environ['SNOWFLAKE_ROLE']}, database: {os.environ['SNOWFLAKE_DATABASE']}")
+          PY
+
+          chmod 600 "$DBT_PROFILES_DIR/profiles.yml"
+
+      - name: Run dbt deps
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dbt deps --target "$DBT_TARGET"
+
+      - name: Run dbt debug
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV SNOWFLAKE_PRIVATE_KEY_PROD || true
+          dbt debug --target "$DBT_TARGET"
+
+      - name: Run dbt build
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Environment: ${DEPLOY_ENV}"
+          echo "Role: ${SNOWFLAKE_ROLE}"
+          echo "Selector: ${DBT_SELECT}"
+
+          EXCLUDE_ARGS=()
+          for selector in ${DBT_BUILD_EXCLUDE}; do
+            EXCLUDE_ARGS+=(--exclude "$selector")
+          done
+
+          dbt build \
+            --select "${DBT_SELECT}" \
+            --target "${DBT_TARGET}" \
+            --fail-fast \
+            "${EXCLUDE_ARGS[@]}"
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "${RUNNER_TEMP}/pip-tmp" || true
+          rm -rf "$HOME/.cache/pip" || true
+          rm -rf "$RUNNER_TEMP/dbt-venv" || true
+          rm -f "${SNOWFLAKE_PRIVATE_KEY_PATH:-}" || true
