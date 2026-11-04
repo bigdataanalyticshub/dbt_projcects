@@ -58,16 +58,16 @@ ORDER BY gr.granted_on, gr.grantee_name;
 ## Stored Procedures
 
 ### ANALYTICS.PROVISION_BU_OPS_ACCESS
-Grants deployment, DML, object creation, and management privileges on one named schema. `CONFID_DATA` is refused.
+Grants deployment, DML, object creation, and management privileges on one named schema. Existing grants are left in place.
 
 ### ANALYTICS.PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS
-Grants `<BU>_OPS` to the SCIM SSO role. Schema grants run only when a database and `P_ADDITIONAL_SCHEMAS` are passed. It does not grant every schema. Passing the database also removes existing OPS grants on `CONFID_DATA`.
+Grants `<BU>_OPS` to the SCIM SSO role. Pass a schema list to grant only those schemas, or `ALL` to grant every schema. `P_IGNORE_SCHEMAS` skips named schemas, including when `ALL` is used. Nothing is revoked.
 
 ### ANALYTICS.PROVISION_BU_READ_ACCESS
-Grants SELECT access on one named schema. `CONFID_DATA` is refused.
+Grants SELECT access on one named schema. Existing grants are left in place.
 
 ### ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS
-Grants `<BU>_READ` to the SCIM SSO role. Schema grants run only when a database and `P_ADDITIONAL_SCHEMAS` are passed. It does not grant every schema. Passing the database also removes existing READ grants on `CONFID_DATA`.
+Grants `<BU>_READ` to the SCIM SSO role. Pass a schema list to grant only those schemas, or `ALL` to grant every schema. `P_IGNORE_SCHEMAS` skips named schemas, including when `ALL` is used. Nothing is revoked.
 
 ### ANALYTICS.MAP_BU_SCIM_ROLES
 Maps Snowflake functional roles to SCIM-provisioned Azure AD SSO roles.
@@ -84,13 +84,23 @@ CALL ANALYTICS.PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS(
     '<BU>'
 );
 
--- Step 1b: optional. Remove CONFID_DATA grants and grant only the schemas listed.
+-- Step 1b: grant only the schemas listed. Existing grants stay.
 CALL ANALYTICS.PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS(
-    'DEV',
-    '<BU>',
-    '<DATABASE>',
-    '<WAREHOUSE>',
-    '<SCHEMA_1>,<SCHEMA_2>'
+    P_ENV => 'DEV',
+    P_BU => '<BU>',
+    P_DATABASE => '<DATABASE>',
+    P_WAREHOUSE => '<WAREHOUSE>',
+    P_ADDITIONAL_SCHEMAS => '<SCHEMA_1>,<SCHEMA_2>'
+);
+
+-- Step 1c: grant every schema except the ignore list.
+CALL ANALYTICS.PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS(
+    P_ENV => 'DEV',
+    P_BU => '<BU>',
+    P_DATABASE => '<DATABASE>',
+    P_WAREHOUSE => '<WAREHOUSE>',
+    P_ADDITIONAL_SCHEMAS => 'ALL',
+    P_IGNORE_SCHEMAS => 'CONFID_DATA'
 );
 
 -- Step 2: migrate the READ role onto the SSO role. No schema grants.
@@ -99,12 +109,21 @@ CALL ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS(
     '<BU>'
 );
 
--- Step 2b: optional. Remove CONFID_DATA grants and grant only the schemas listed.
+-- Step 2b: grant only the schemas listed. Existing grants stay.
 CALL ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS(
-    'DEV',
-    '<BU>',
-    '<DATABASE>',
-    '<SCHEMA_1>,<SCHEMA_2>'
+    P_ENV => 'DEV',
+    P_BU => '<BU>',
+    P_DATABASE => '<DATABASE>',
+    P_ADDITIONAL_SCHEMAS => '<SCHEMA_1>,<SCHEMA_2>'
+);
+
+-- Step 2c: grant every schema except the ignore list.
+CALL ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS(
+    P_ENV => 'DEV',
+    P_BU => '<BU>',
+    P_DATABASE => '<DATABASE>',
+    P_ADDITIONAL_SCHEMAS => 'ALL',
+    P_IGNORE_SCHEMAS => 'CONFID_DATA'
 );
 
 -- Step 3

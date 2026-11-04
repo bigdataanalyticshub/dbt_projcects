@@ -1,9 +1,8 @@
 -- =============================================================================
 -- PROVISION_BU_OPS_ACCESS
 -- Grants deployment / DML privileges on one schema to <BU>_OPS.
--- CONFID_DATA is confidential and is never granted.
--- Call once per schema. PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS accepts an
--- optional schema list; it does not discover schemas on its own.
+-- Does not revoke existing grants. INFORMATION_SCHEMA is skipped.
+-- Schema selection is done by PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS.
 -- =============================================================================
 
 CREATE OR REPLACE PROCEDURE ANALYTICS.PROVISION_BU_OPS_ACCESS(
@@ -54,7 +53,7 @@ BEGIN
         RETURN 'ERROR: P_BU, P_DATABASE, P_SCHEMA, and P_WAREHOUSE must contain only letters, numbers, and underscores.';
     END IF;
 
-    IF (v_schema IN ('CONFID_DATA', 'INFORMATION_SCHEMA')) THEN
+    IF (v_schema = 'INFORMATION_SCHEMA') THEN
         RETURN 'SKIPPED: ' || v_fqn_schema || ' is excluded. ' || v_ops_role || ' was not granted access.';
     END IF;
 

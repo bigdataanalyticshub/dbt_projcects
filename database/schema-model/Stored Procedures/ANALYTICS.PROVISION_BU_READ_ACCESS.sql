@@ -1,9 +1,8 @@
 -- =============================================================================
 -- PROVISION_BU_READ_ACCESS
 -- Grants USAGE + SELECT on one schema to <BU>_READ.
--- CONFID_DATA is confidential and is never granted.
--- Call once per schema. PROVISION_BU_READ_ACCESS_ALL_SCHEMAS accepts an
--- optional schema list; it does not discover schemas on its own.
+-- Does not revoke existing grants. INFORMATION_SCHEMA is skipped.
+-- Schema selection is done by PROVISION_BU_READ_ACCESS_ALL_SCHEMAS.
 -- =============================================================================
 
 CREATE OR REPLACE PROCEDURE ANALYTICS.PROVISION_BU_READ_ACCESS(
@@ -53,7 +52,7 @@ BEGIN
         RETURN 'ERROR: P_BU, P_DATABASE, and P_SCHEMA must contain only letters, numbers, and underscores.';
     END IF;
 
-    IF (v_schema IN ('CONFID_DATA', 'INFORMATION_SCHEMA')) THEN
+    IF (v_schema = 'INFORMATION_SCHEMA') THEN
         RETURN 'SKIPPED: ' || v_fqn_schema || ' is excluded. ' || v_read_role || ' was not granted access.';
     END IF;
 
