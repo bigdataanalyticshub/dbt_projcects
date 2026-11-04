@@ -1,26 +1,29 @@
 -- =============================================================================
--- PROVISION_BU_READ_ACCESS_ALL_SCHEMAS
--- Wrapper: calls PROVISION_BU_READ_ACCESS for every schema in P_DATABASE.
--- Excludes INFORMATION_SCHEMA only. Requires PROVISION_BU_READ_ACCESS in ANALYTICS.
+-- PROVISION_BU_READ_ACCESS
+-- Grants USAGE + SELECT on one schema to <BU>_READ.
+-- CONFID_DATA is confidential and is never granted.
+-- Call once per schema. PROVISION_BU_READ_ACCESS_ALL_SCHEMAS accepts an
+-- optional schema list; it does not discover schemas on its own.
 -- =============================================================================
 
-CREATE OR REPLACE PROCEDURE ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS(
+CREATE OR REPLACE PROCEDURE ANALYTICS.PROVISION_BU_READ_ACCESS(
     P_ENV      STRING,   -- DEV | QA | UAT | PROD
     P_BU       STRING,   -- e.g. STRATEGY_AND_PLANNING
-    P_DATABASE STRING    -- e.g. STRATEGY_AND_PLANNING_ODS
+    P_DATABASE STRING,   -- e.g. STRATEGY_AND_PLANNING_ODS
+    P_SCHEMA   STRING    -- e.g. DBO
 )
 RETURNS STRING
 LANGUAGE SQL
 EXECUTE AS CALLER
 AS
 DECLARE
-    v_db      STRING;
-    v_query   STRING;
-    v_schema_rs RESULTSET;
-    v_schema  STRING;
-    v_msg     STRING;
-    v_count   NUMBER DEFAULT 0;
-    v_summary STRING DEFAULT '';
+    v_ops_role    STRING;
+    v_read_role   STRING;
+    v_db          STRING;
+    v_schema      STRING;
+    v_fqn_schema  STRING;
+    v_sql         STRING;
+    v_result      STRING;
 BEGIN
     IF (P_ENV IS NULL OR TRIM(P_ENV) = '') THEN
         RETURN 'ERROR: P_ENV is required (DEV, QA, UAT, or PROD).';
@@ -34,30 +37,55 @@ BEGIN
         RETURN 'ERROR: P_DATABASE is required.';
     END IF;
 
-    v_db := UPPER(TRIM(P_DATABASE));
-
-    v_query := 'SELECT SCHEMA_NAME '
-            || 'FROM ' || v_db || '.INFORMATION_SCHEMA.SCHEMATA '
-            || 'WHERE CATALOG_NAME = ''' || v_db || ''' '
-            || 'AND SCHEMA_NAME <> ''INFORMATION_SCHEMA'' '
-            || 'ORDER BY SCHEMA_NAME';
-
-    v_schema_rs := (EXECUTE IMMEDIATE :v_query);
-
-    -- Iterate RESULTSET directly; do not declare CURSOR FOR an uninitialized RESULTSET
-    FOR schema_row IN v_schema_rs DO
-        v_schema := schema_row.SCHEMA_NAME;
-
-        CALL PROVISION_BU_READ_ACCESS(:P_ENV, :P_BU, :v_db, :v_schema) INTO :v_msg;
-
-        v_count := v_count + 1;
-        v_summary := v_summary || v_schema || ': ' || v_msg || CHAR(10);
-    END FOR;
-
-    IF (v_count = 0) THEN
-        RETURN 'WARNING: No schemas found in ' || v_db || ' (excluding INFORMATION_SCHEMA).';
+    IF (P_SCHEMA IS NULL OR TRIM(P_SCHEMA) = '') THEN
+        RETURN 'ERROR: P_SCHEMA is required.';
     END IF;
 
-    RETURN 'PROCESSED ' || v_count || ' schema(s) in ' || v_db || ' (env=' || UPPER(TRIM(P_ENV)) || ').'
-        || CHAR(10) || v_summary;
+    v_ops_role    := UPPER(TRIM(P_BU)) || '_OPS';
+    v_read_role   := UPPER(TRIM(P_BU)) || '_READ';
+    v_db          := UPPER(TRIM(P_DATABASE));
+    v_schema      := UPPER(TRIM(P_SCHEMA));
+    v_fqn_schema  := v_db || '.' || v_schema;
+
+    IF (NOT REGEXP_LIKE(v_read_role, '^[A-Z][A-Z0-9_]*$')
+        OR NOT REGEXP_LIKE(v_db, '^[A-Z][A-Z0-9_]*$')
+        OR NOT REGEXP_LIKE(v_schema, '^[A-Z][A-Z0-9_]*$')) THEN
+        RETURN 'ERROR: P_BU, P_DATABASE, and P_SCHEMA must contain only letters, numbers, and underscores.';
+    END IF;
+
+    IF (v_schema IN ('CONFID_DATA', 'INFORMATION_SCHEMA')) THEN
+        RETURN 'SKIPPED: ' || v_fqn_schema || ' is excluded. ' || v_read_role || ' was not granted access.';
+    END IF;
+
+    -- OPS role shell only — use PROVISION_BU_OPS_ACCESS for OPS grants
+    v_sql := 'CREATE ROLE IF NOT EXISTS ' || v_ops_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_sql := 'CREATE ROLE IF NOT EXISTS ' || v_read_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_sql := 'GRANT USAGE ON DATABASE ' || v_db || ' TO ROLE ' || v_read_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_sql := 'GRANT USAGE ON SCHEMA ' || v_fqn_schema || ' TO ROLE ' || v_read_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_sql := 'GRANT SELECT ON ALL TABLES IN SCHEMA ' || v_fqn_schema || ' TO ROLE ' || v_read_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_sql := 'GRANT SELECT ON FUTURE TABLES IN SCHEMA ' || v_fqn_schema || ' TO ROLE ' || v_read_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_sql := 'GRANT SELECT ON ALL VIEWS IN SCHEMA ' || v_fqn_schema || ' TO ROLE ' || v_read_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_sql := 'GRANT SELECT ON FUTURE VIEWS IN SCHEMA ' || v_fqn_schema || ' TO ROLE ' || v_read_role;
+    EXECUTE IMMEDIATE :v_sql;
+
+    v_result := 'SUCCESS: Ensured ' || v_ops_role
+             || '; created/updated ' || v_read_role
+             || ' with read access on ' || v_fqn_schema
+             || ' (env=' || UPPER(TRIM(P_ENV)) || ').';
+
+    RETURN v_result;
 END;

@@ -58,16 +58,16 @@ ORDER BY gr.granted_on, gr.grantee_name;
 ## Stored Procedures
 
 ### ANALYTICS.PROVISION_BU_OPS_ACCESS
-Creates a Business Unit OPS role and grants deployment, DML, object creation, and management privileges on a schema.
+Grants deployment, DML, object creation, and management privileges on one named schema. `CONFID_DATA` is refused.
 
 ### ANALYTICS.PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS
-Creates OPS access across all schemas within a database.
+Grants `<BU>_OPS` to the SCIM SSO role. Schema grants run only when a database and `P_ADDITIONAL_SCHEMAS` are passed. It does not grant every schema. Passing the database also removes existing OPS grants on `CONFID_DATA`.
 
 ### ANALYTICS.PROVISION_BU_READ_ACCESS
-Creates a READ role and grants SELECT access on a schema.
+Grants SELECT access on one named schema. `CONFID_DATA` is refused.
 
 ### ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS
-Creates READ access across all schemas within a database.
+Grants `<BU>_READ` to the SCIM SSO role. Schema grants run only when a database and `P_ADDITIONAL_SCHEMAS` are passed. It does not grant every schema. Passing the database also removes existing READ grants on `CONFID_DATA`.
 
 ### ANALYTICS.MAP_BU_SCIM_ROLES
 Maps Snowflake functional roles to SCIM-provisioned Azure AD SSO roles.
@@ -78,19 +78,33 @@ Removes redundant direct role assignments after migration.
 ## Migration Workflow
 
 ```sql
--- Step 1
+-- Step 1: migrate the OPS role onto the SSO role. No schema grants.
+CALL ANALYTICS.PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS(
+    'DEV',
+    '<BU>'
+);
+
+-- Step 1b: optional. Remove CONFID_DATA grants and grant only the schemas listed.
 CALL ANALYTICS.PROVISION_BU_OPS_ACCESS_ALL_SCHEMAS(
     'DEV',
     '<BU>',
     '<DATABASE>',
-    '<WAREHOUSE>'
+    '<WAREHOUSE>',
+    '<SCHEMA_1>,<SCHEMA_2>'
 );
 
--- Step 2
+-- Step 2: migrate the READ role onto the SSO role. No schema grants.
+CALL ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS(
+    'DEV',
+    '<BU>'
+);
+
+-- Step 2b: optional. Remove CONFID_DATA grants and grant only the schemas listed.
 CALL ANALYTICS.PROVISION_BU_READ_ACCESS_ALL_SCHEMAS(
     'DEV',
     '<BU>',
-    '<DATABASE>'
+    '<DATABASE>',
+    '<SCHEMA_1>,<SCHEMA_2>'
 );
 
 -- Step 3
