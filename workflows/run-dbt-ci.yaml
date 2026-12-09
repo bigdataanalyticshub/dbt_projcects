@@ -1,68 +1,67 @@
-name: dbt Project CD
-run-name: dbt CD — ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.target_env) || 'preprod (staging auto)' }} by ${{ github.actor }}
+name: dbt CI
+run-name: dbt CI - ${{ github.event_name }} by ${{ github.actor }}
 
 on:
   workflow_dispatch:
-    inputs:
-      target_env:
-        description: Deployment environment
-        type: choice
-        options:
-          - preprod
-          - dev
-          - prod
-        default: preprod
-      run_build:
-        description: Execute dbt build after deploy
-        type: boolean
-        default: true
   push:
+    branches:
+      - "feature*"
+      - staging
+    paths:
+      - "transformation/**"
+      - "requirements.txt"
+      - ".github/workflows/run-dbt-ci.yaml"
+      - ".pre-commit-config.yaml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - staging
     paths:
       - "transformation/**"
       - "requirements.txt"
-      - ".github/workflows/run-dbt-cd.yaml"
+      - ".github/workflows/run-dbt-ci.yaml"
+      - ".pre-commit-config.yaml"
 
 permissions:
   contents: read
-  statuses: write
-  actions: read
 
 env:
   PROJECT_DIR: transformation
-  # dbt-core version for `snow dbt deploy --dbt-version` (Snowflake DBT PROJECT object)
-  DBT_VERSION: "1.10.15"
-  # dbt-snowflake adapter on PyPI (latest 1.10.x)
-  DBT_SNOWFLAKE_VERSION: "1.10.8"
-  SNOWFLAKE_DBT_PROJECT_NAME: DATAWAREHOUSE
+  # Pin both. dbt-snowflake depends on dbt-core<2.0,>=1.10.0rc0;
+  # the rc0 specifier lets pip pick prereleases such as 1.13.0b1.
+  DBT_VERSION: "1.12.3"
+  # dbt-snowflake adapter on PyPI, same minor as dbt-core
+  DBT_SNOWFLAKE_VERSION: "1.12.3"
 
-  # Pin Snow CLI for reproducible deploys (override via repo variable if needed)
-  SNOWFLAKE_CLI_VERSION: ">=3.11.0,<4.0.0"
+  # CI always targets dev on push / PR / manual dispatch
+  DEPLOY_ENV: dev
 
-  DBT_BUILD_EXCLUDE: "path:analyses"
-  SNOWFLAKE_ROLE: CTS_OPS
-  PREPROD_COMMIT_STATUS_CONTEXT: preprod-cd
+  # Analyses reference prod-only relations; strip them so dbt parse can succeed
+  DBT_STRIP_ANALYSES: "true"
 
 concurrency:
-  group: dbt-project-cd-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.target_env || 'preprod' }}
-  cancel-in-progress: false
+  group: dbt-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  dbt-project-cd:
-    # Runner labels: dev → dawapdbtsnowflake; preprod + prod → prod (same host, prod Private Link)
+  dbt-ci:
+    # Route to the env-specific self-hosted runner (labels: sand on dbt_runner1, dev on dawapdbtsnowflake).
+    # Runners must carry the matching label or the job will stay queued.
     runs-on:
       - self-hosted
       - linux
       - x64
-      - ${{ (github.event_name == 'workflow_dispatch' && inputs.target_env || 'preprod') != 'dev' && 'prod' || 'dev' }}
-    # timeout-minutes: 45
-    # GitHub Environment enables per-env secrets + optional approval gates (configure in repo settings)
-    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.target_env || 'preprod' }}
+      - dbt
+      - dev
+    timeout-minutes: 30
+    environment: dev
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          # Full history so pre-commit can diff against the base ref
+          fetch-depth: 0
 
       - name: Configure runner environment
         shell: bash
@@ -72,6 +71,7 @@ jobs:
           echo "Runner user: $(whoami) (uid=$(id -u))"
           echo "Runner name: ${RUNNER_NAME:-unknown}"
           echo "Hostname: $(hostname)"
+          echo "CI DEPLOY_ENV=${DEPLOY_ENV}"
           echo "HOME=${HOME}"
           echo "RUNNER_TEMP=${RUNNER_TEMP}"
 
@@ -84,25 +84,9 @@ jobs:
             echo "PIP_CACHE_DIR=${PIP_TMP}"
           } >> "$GITHUB_ENV"
 
-          DBT_PROFILES="${HOME}/.dbt-projects"
+          DBT_PROFILES="${HOME}/.dbt"
           mkdir -p "${DBT_PROFILES}"
-
-          # Shared path across re-runs/users on the same host; falls back to HOME if /opt not writable
-          if mkdir -p /opt/dbt-state 2>/dev/null || sudo mkdir -p /opt/dbt-state 2>/dev/null; then
-            chmod 1777 /opt/dbt-state 2>/dev/null || sudo chmod 1777 /opt/dbt-state 2>/dev/null || true
-            MANIFEST_ROOT="/opt/dbt-state"
-          else
-            MANIFEST_ROOT="${HOME}/.dbt-state"
-          fi
-          mkdir -p "${MANIFEST_ROOT}"
-
-          {
-            echo "DBT_PROJECT_PROFILES_DIR=${DBT_PROFILES}"
-            echo "DBT_PROFILES_DIR=${DBT_PROFILES}"
-            echo "MANIFEST_ROOT=${MANIFEST_ROOT}"
-          } >> "$GITHUB_ENV"
-
-          echo "Runner user: $(whoami), MANIFEST_ROOT=${MANIFEST_ROOT}"
+          echo "DBT_PROFILES_DIR=${DBT_PROFILES}" >> "$GITHUB_ENV"
 
           python_version_ok() {
             "$1" --version 2>&1 | grep -qE 'Python 3\.(1[1-9]|[2-9][0-9])'
@@ -149,7 +133,9 @@ jobs:
           fi
 
           "${DBT_PYTHON}" -m pip install --upgrade pip setuptools wheel
-          "${DBT_PYTHON}" -m pip install "dbt-snowflake==${DBT_SNOWFLAKE_VERSION}"
+          "${DBT_PYTHON}" -m pip install --no-cache-dir \
+            "dbt-core==${DBT_VERSION}" \
+            "dbt-snowflake==${DBT_SNOWFLAKE_VERSION}"
 
           {
             echo "DBT_PYTHON=${DBT_PYTHON}"
@@ -158,96 +144,42 @@ jobs:
 
           "${DBT_PYTHON}" --version
 
-      - name: Resolve deployment environment
+      - name: Resolve CI environment
         shell: bash
         env:
           SNOWFLAKE_PRIVATE_KEY_DEV: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_DEV }}
-          SNOWFLAKE_PRIVATE_KEY_PROD: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PROD }}
-          # Boolean false is falsy in GitHub expressions — do not use `inputs.run_build || 'true'`.
-          RUN_BUILD_INPUT: ${{ github.event_name == 'push' && 'true' || format('{0}', inputs.run_build) }}
         run: |
           set -euo pipefail
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            DEPLOY_ENV="${{ inputs.target_env }}"
-          else
-            DEPLOY_ENV="preprod"
+          if [ "${DEPLOY_ENV}" != "dev" ]; then
+            echo "ERROR: CI only supports DEPLOY_ENV=dev (got ${DEPLOY_ENV})"
+            exit 1
           fi
 
-          case "${DEPLOY_ENV}" in
-            preprod)
-              # Same Snowflake account + key as prod; only database differs
-              ACCOUNT_RAW="${{ secrets.DBT_SNOWFLAKE_ACCOUNT_PROD }}"
-              echo "DBT_TARGET=preprod" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_DATABASE=DATAWAREHOUSE_CTS__PREPROD" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_SCHEMA=ANALYTICS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_ROLE=CTS_OPS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_WAREHOUSE=WH_TAG_L" >> "$GITHUB_ENV"
-              echo "DBT_BUILD_ALLOW_FAILURE=false" >> "$GITHUB_ENV"
-              echo "DBT_STRIP_ANALYSES=true" >> "$GITHUB_ENV"
-              SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_PROD:-}"
-              ;;
-            dev)
-              ACCOUNT_RAW="${{ secrets.DBT_SNOWFLAKE_ACCOUNT_DEV }}"
-              echo "DBT_TARGET=dev" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_DATABASE=DATAWAREHOUSE_CTS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_SCHEMA=ANALYTICS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_ROLE=CTS_OPS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_WAREHOUSE=WH_TAG_M" >> "$GITHUB_ENV"
-              echo "DBT_BUILD_ALLOW_FAILURE=false" >> "$GITHUB_ENV"
-              echo "DBT_STRIP_ANALYSES=true" >> "$GITHUB_ENV"
-              SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_DEV:-}"
-              ;;
-            prod)
-              ACCOUNT_RAW="${{ secrets.DBT_SNOWFLAKE_ACCOUNT_PROD }}"
-              echo "DBT_TARGET=prod" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_DATABASE=DATAWAREHOUSE_CTS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_SCHEMA=ANALYTICS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_ROLE=CTS_OPS" >> "$GITHUB_ENV"
-              echo "SNOWFLAKE_WAREHOUSE=WH_TAG_L" >> "$GITHUB_ENV"
-              echo "DBT_BUILD_ALLOW_FAILURE=false" >> "$GITHUB_ENV"
-              echo "DBT_STRIP_ANALYSES=true" >> "$GITHUB_ENV"
-              SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_PROD:-}"
-              ;;
-            *)
-              echo "ERROR: unsupported DEPLOY_ENV=${DEPLOY_ENV}"
-              exit 1
-              ;;
-          esac
+          ACCOUNT_RAW="${{ secrets.DBT_SNOWFLAKE_ACCOUNT_DEV }}"
+          SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_DEV:-}"
+
+          echo "DBT_SNOWFLAKE_TARGET=dev" >> "$GITHUB_ENV"
+          echo "SNOWFLAKE_DATABASE=DATAWAREHOUSE_CTS" >> "$GITHUB_ENV"
+          echo "SNOWFLAKE_SCHEMA=ANALYTICS" >> "$GITHUB_ENV"
+          echo "SNOWFLAKE_ROLE=DBT_DEVELOPER" >> "$GITHUB_ENV"
+          echo "SNOWFLAKE_WAREHOUSE=WH_TAG_M" >> "$GITHUB_ENV"
 
           if [ -z "${ACCOUNT_RAW:-}" ]; then
-            if [ "${DEPLOY_ENV}" = "preprod" ]; then
-              echo "ERROR: DBT_SNOWFLAKE_ACCOUNT_PROD secret is not set (preprod reuses prod account)"
-            else
-              echo "ERROR: DBT_SNOWFLAKE_ACCOUNT_${DEPLOY_ENV^^} secret is not set"
-            fi
+            echo "ERROR: DBT_SNOWFLAKE_ACCOUNT_DEV secret is not set"
             exit 1
           fi
 
           if [ -z "${SNOWFLAKE_PRIVATE_KEY:-}" ]; then
-            if [ "${DEPLOY_ENV}" = "preprod" ]; then
-              echo "ERROR: SNOWFLAKE_PRIVATE_KEY_PROD secret is not set (preprod reuses prod key)"
-            else
-              echo "ERROR: SNOWFLAKE_PRIVATE_KEY_${DEPLOY_ENV^^} secret is not set"
-            fi
+            echo "ERROR: SNOWFLAKE_PRIVATE_KEY_DEV secret is not set"
             exit 1
           fi
-
-          if [ "${RUN_BUILD_INPUT}" = "true" ]; then
-            echo "DBT_RUN_BUILD=true" >> "$GITHUB_ENV"
-          else
-            echo "DBT_RUN_BUILD=false" >> "$GITHUB_ENV"
-          fi
-
-          echo "DEPLOY_ENV=${DEPLOY_ENV}" >> "$GITHUB_ENV"
-          echo "GIT_REF=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
-          echo "SNOWFLAKE_USER=${{ secrets.DBT_SNOWFLAKE_USER }}" >> "$GITHUB_ENV"
 
           ACCOUNT="${ACCOUNT_RAW#https://}"
           ACCOUNT="${ACCOUNT#http://}"
           ACCOUNT="${ACCOUNT%%/*}"
 
-          # dbt/Snow CLI account must be the locator (no .snowflakecomputing.com) or login URL 404s
+          # dbt account must be the locator (no .snowflakecomputing.com) or login URL 404s
           if [[ "${ACCOUNT}" == *".snowflakecomputing.com"* ]]; then
             SNOWFLAKE_HOST="${ACCOUNT}"
             SNOWFLAKE_ACCOUNT="${ACCOUNT%.snowflakecomputing.com}"
@@ -258,248 +190,63 @@ jobs:
 
           echo "SNOWFLAKE_ACCOUNT=${SNOWFLAKE_ACCOUNT}" >> "$GITHUB_ENV"
           echo "SNOWFLAKE_HOST=${SNOWFLAKE_HOST}" >> "$GITHUB_ENV"
-
-          echo "Deploy environment: ${DEPLOY_ENV}"
+          echo "DEPLOY_ENV=${DEPLOY_ENV}" >> "$GITHUB_ENV"
+          echo "Resolved CI environment: ${DEPLOY_ENV}"
           echo "Snowflake account secret: ${ACCOUNT}"
           echo "Snowflake account (dbt): ${SNOWFLAKE_ACCOUNT}"
           echo "Snowflake host: ${SNOWFLAKE_HOST}"
-          echo "Snowflake user: ${{ secrets.DBT_SNOWFLAKE_USER }}"
-          echo "dbt target: ${DBT_TARGET:-set in case block}"
-          echo "run build: ${RUN_BUILD_INPUT}"
 
-      - name: Restore manifest baseline
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-
-          STATE_DIR="${MANIFEST_ROOT}/${DEPLOY_ENV}"
-          mkdir -p "${STATE_DIR}"
-          ARTIFACT_NAME="dbt-manifest-${DEPLOY_ENV}"
-          RESTORE_DIR="${RUNNER_TEMP}/manifest-restore"
-
-          restore_from_file() {
-            local src="$1"
-            cp "${src}" "${STATE_DIR}/manifest.json"
-            echo "Restored manifest from ${src}"
-            ls -la "${STATE_DIR}/manifest.json"
-          }
-
-          if [ -f "${STATE_DIR}/manifest.json" ]; then
-            echo "Local manifest already present: ${STATE_DIR}/manifest.json"
-            ls -la "${STATE_DIR}/manifest.json"
-            exit 0
-          fi
-
-          LEGACY="${HOME}/.dbt-state/${DEPLOY_ENV}/manifest.json"
-          if [ -f "${LEGACY}" ]; then
-            restore_from_file "${LEGACY}"
-            exit 0
-          fi
-
-          echo "No local manifest on runner — downloading GitHub artifact ${ARTIFACT_NAME} via API (no gh CLI required)..."
-
-          rm -rf "${RESTORE_DIR}"
-          mkdir -p "${RESTORE_DIR}"
-
-          # Uses DBT_PYTHON from Configure runner step + GitHub REST API (self-hosted runners often lack gh)
-          STATE_DIR="${STATE_DIR}" \
-          RESTORE_DIR="${RESTORE_DIR}" \
-          ARTIFACT_NAME="${ARTIFACT_NAME}" \
-          "$DBT_PYTHON" - <<'PY' || true
-          import io
-          import json
-          import os
-          import shutil
-          import sys
-          import urllib.error
-          import urllib.request
-          import zipfile
-
-          token = os.environ["GH_TOKEN"]
-          repo = os.environ["GITHUB_REPOSITORY"]
-          current_run_id = int(os.environ["GITHUB_RUN_ID"])
-          branch = os.environ["GITHUB_REF_NAME"]
-          artifact_name = os.environ["ARTIFACT_NAME"]
-          state_dir = os.environ["STATE_DIR"]
-          restore_dir = os.environ["RESTORE_DIR"]
-
-          def api_get(url: str) -> dict:
-              req = urllib.request.Request(
-                  url,
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "X-GitHub-Api-Version": "2022-11-28",
-                  },
-              )
-              with urllib.request.urlopen(req, timeout=60) as resp:
-                  return json.load(resp)
-
-          try:
-              workflow = api_get(
-                  f"https://api.github.com/repos/{repo}/actions/workflows/run-dbt-cd.yaml"
-              )
-              workflow_id = workflow["id"]
-
-              runs = api_get(
-                  f"https://api.github.com/repos/{repo}/actions/workflows/{workflow_id}/runs"
-                  f"?branch={branch}&status=success&per_page=20"
-              )
-
-              prior_run_id = None
-              for run in runs.get("workflow_runs", []):
-                  if run["id"] != current_run_id:
-                      prior_run_id = run["id"]
-                      break
-
-              if not prior_run_id:
-                  print("No prior successful CD run found — bootstrap phased build")
-                  sys.exit(0)
-
-              artifacts = api_get(
-                  f"https://api.github.com/repos/{repo}/actions/runs/{prior_run_id}/artifacts"
-              )
-
-              artifact_id = None
-              artifact_names = [artifact_name, "dbt-manifest-preprod", "dbt-manifest-main"]
-              for artifact in artifacts.get("artifacts", []):
-                  if artifact.get("name") in artifact_names and not artifact.get("expired"):
-                      artifact_id = artifact["id"]
-                      break
-
-              if not artifact_id:
-                  print(
-                      f"No artifact '{artifact_name}' on prior run {prior_run_id} — bootstrap phased build"
-                  )
-                  sys.exit(0)
-
-              req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}/zip",
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "X-GitHub-Api-Version": "2022-11-28",
-                  },
-              )
-              with urllib.request.urlopen(req, timeout=120) as resp:
-                  zip_bytes = resp.read()
-
-              os.makedirs(restore_dir, exist_ok=True)
-              with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-                  zf.extractall(restore_dir)
-
-              manifest_src = os.path.join(restore_dir, "manifest.json")
-              if not os.path.isfile(manifest_src):
-                  for root, _, files in os.walk(restore_dir):
-                      if "manifest.json" in files:
-                          manifest_src = os.path.join(root, "manifest.json")
-                          break
-
-              if not os.path.isfile(manifest_src):
-                  print(f"Artifact from run {prior_run_id} had no manifest.json — bootstrap phased build")
-                  sys.exit(0)
-
-              os.makedirs(state_dir, exist_ok=True)
-              dest = os.path.join(state_dir, "manifest.json")
-              shutil.copy(manifest_src, dest)
-              print(f"Downloaded manifest from run {prior_run_id} ({os.path.getsize(dest)} bytes)")
-          except urllib.error.HTTPError as exc:
-              body = exc.read().decode("utf-8", errors="replace")
-              print(f"GitHub API error {exc.code}: {body}", file=sys.stderr)
-          except Exception as exc:
-              print(f"Manifest restore skipped: {exc}", file=sys.stderr)
-          PY
-
-          if [ -f "${STATE_DIR}/manifest.json" ]; then
-            echo "Manifest baseline ready at ${STATE_DIR}/manifest.json"
-            ls -la "${STATE_DIR}/manifest.json"
-          else
-            echo "Proceeding without remote manifest — bootstrap phased build"
-          fi
-
-      - name: Initialize dbt state
-        shell: bash
-        run: |
-          set -euo pipefail
-          STATE_DIR="${MANIFEST_ROOT}/${DEPLOY_ENV}"
-          mkdir -p "${STATE_DIR}"
-          mkdir -p "${RUNNER_TEMP}/dbt-state"
-
-          echo "Initialize state: user=$(whoami) MANIFEST_ROOT=${MANIFEST_ROOT} DEPLOY_ENV=${DEPLOY_ENV}"
-          echo "Looking for: ${STATE_DIR}/manifest.json"
-          ls -la "${STATE_DIR}" || true
-
-          if [ -f "${STATE_DIR}/manifest.json" ]; then
-            cp "${STATE_DIR}/manifest.json" "${RUNNER_TEMP}/dbt-state/manifest.json"
-            echo "DBT_STATE_AVAILABLE=true" >> "$GITHUB_ENV"
-            echo "DBT_BUILD_MODE=state_modified" >> "$GITHUB_ENV"
-            echo "Found previous manifest ($(wc -c < "${STATE_DIR}/manifest.json") bytes) — will use state:modified+"
-          else
-            echo "DBT_STATE_AVAILABLE=false" >> "$GITHUB_ENV"
-            echo "DBT_BUILD_MODE=bootstrap_phased" >> "$GITHUB_ENV"
-            echo "No manifest found — bootstrap phased build (staging → marts)"
-          fi
-
-          echo "DBT_STATE_DIR=${RUNNER_TEMP}/dbt-state" >> "$GITHUB_ENV"
       - name: Verify Python 3.11 and dbt
         shell: bash
         run: |
           set -euo pipefail
           "$DBT_PYTHON" --version | grep -qE 'Python 3\.(1[1-9]|[2-9][0-9])'
           command -v dbt
-          dbt --version
-          dbt --version | grep -q "${DBT_SNOWFLAKE_VERSION}"
+          # Capture full output first. `grep -q` closes the pipe early; dbt 1.13+
+          # then raises BrokenPipeError on the v2 announcement (exit 120).
+          VERSION_OUTPUT="$(dbt --version)"
+          printf '%s\n' "${VERSION_OUTPUT}"
+          echo "${VERSION_OUTPUT}" | grep -F "installed: ${DBT_VERSION}" >/dev/null
+          echo "${VERSION_OUTPUT}" | grep -F "snowflake: ${DBT_SNOWFLAKE_VERSION}" >/dev/null
 
-      - name: Install Snowflake CLI (isolated venv)
+      - name: Lint SQL (sqlfluff via pre-commit)
         shell: bash
+        env:
+          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          "$DBT_PYTHON" -m pip install pre-commit
 
-          SNOW_VENV="$RUNNER_TEMP/snow-cli-venv"
-          rm -rf "$SNOW_VENV"
-          "$DBT_PYTHON" -m venv "$SNOW_VENV"
+          # Lint only files changed in this PR / push; fall back to all files when no base exists
+          if [ -n "${BASE_REF:-}" ]; then
+            FROM_REF="origin/${BASE_REF}"
+          elif [ -n "${BEFORE_SHA:-}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            FROM_REF="${BEFORE_SHA}"
+          else
+            FROM_REF=""
+          fi
 
-          "$SNOW_VENV/bin/python" -m pip install --upgrade pip setuptools wheel
-          "$SNOW_VENV/bin/python" -m pip install "protobuf>=5.28.1"
-          "$SNOW_VENV/bin/python" -m pip install "snowflake-cli${SNOWFLAKE_CLI_VERSION}"
-          "$SNOW_VENV/bin/python" -m pip install --force-reinstall "protobuf>=5.28.1"
+          if [ -n "${FROM_REF}" ]; then
+            echo "Linting files changed between ${FROM_REF} and HEAD"
+            "$DBT_PYTHON" -m pre_commit run sqlfluff-lint --from-ref "${FROM_REF}" --to-ref HEAD --show-diff-on-failure
+          else
+            echo "No base ref — linting all files"
+            "$DBT_PYTHON" -m pre_commit run sqlfluff-lint --all-files --show-diff-on-failure
+          fi
 
-          # dbt-venv also has a `snow` binary (protobuf 4.x) — must not use it.
-          export PATH="$SNOW_VENV/bin:$PATH"
-          echo "SNOW_VENV=$SNOW_VENV" >> "$GITHUB_ENV"
-          echo "SNOW_CLI=$SNOW_VENV/bin/snow" >> "$GITHUB_ENV"
-          echo "PATH=$SNOW_VENV/bin:$PATH" >> "$GITHUB_ENV"
-
-          "$SNOW_VENV/bin/python" - <<'PY'
-          from google.protobuf import runtime_version
-          print("Snow CLI venv protobuf OK:", runtime_version.__name__)
-          PY
-
-          echo "which snow: $(command -v snow)"
-          echo "snow resolves to: $(readlink -f "$(command -v snow)")"
-          "$SNOW_VENV/bin/snow" --version
-
-      - name: Create Snowflake private key file
+      - name: Prepare Snowflake private key file
         shell: bash
         env:
           SNOWFLAKE_PRIVATE_KEY_DEV: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_DEV }}
-          SNOWFLAKE_PRIVATE_KEY_PROD: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PROD }}
         run: |
           set -euo pipefail
 
-          case "${DEPLOY_ENV}" in
-            preprod|prod) SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_PROD:-}" ;;
-            dev)          SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_DEV:-}" ;;
-            *)
-              echo "ERROR: unsupported DEPLOY_ENV=${DEPLOY_ENV}"
-              exit 1
-              ;;
-          esac
+          SNOWFLAKE_PRIVATE_KEY="${SNOWFLAKE_PRIVATE_KEY_DEV:-}"
 
           if [ -z "${SNOWFLAKE_PRIVATE_KEY:-}" ]; then
-            echo "ERROR: Private key secret is not set for ${DEPLOY_ENV}"
+            echo "ERROR: Private key secret is not set for dev"
             exit 1
           fi
 
@@ -510,7 +257,7 @@ jobs:
           KEY_CLEAN="$KEY_DIR/rsa_key.clean"
 
           printf '%b' "${SNOWFLAKE_PRIVATE_KEY}" > "$KEY_RAW"
-          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV SNOWFLAKE_PRIVATE_KEY_PROD
+          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV
 
           # Normalize messy pastes: one-line keys, spaces, literal \n, header on same line as body
           "$DBT_PYTHON" - "$KEY_RAW" "$KEY_CLEAN" <<'PY'
@@ -561,11 +308,7 @@ jobs:
           if ! openssl pkey -in "$KEY_FILE" -noout 2>"$KEY_DIR/openssl.err"; then
             echo "ERROR: Private key failed OpenSSL validation for ${DEPLOY_ENV}"
             sed 's/^/  /' "$KEY_DIR/openssl.err" || true
-            if [ "${DEPLOY_ENV}" = "preprod" ]; then
-              echo "Update SNOWFLAKE_PRIVATE_KEY_PROD — paste the full contents of the original .p8 file"
-            else
-              echo "Update SNOWFLAKE_PRIVATE_KEY_${DEPLOY_ENV^^} — paste the full contents of the original .p8 file"
-            fi
+            echo "Update SNOWFLAKE_PRIVATE_KEY_DEV — paste the full contents of the original .p8 file"
             exit 1
           fi
 
@@ -575,23 +318,72 @@ jobs:
           echo "Prepared PKCS#8 key file for ${DEPLOY_ENV}"
           echo "Public key fingerprint: $(openssl pkey -in "$KEY_FILE" -pubout -outform DER 2>/dev/null | openssl sha256 | awk '{print $2}')"
 
-      - name: Create profiles.yml for DBT PROJECT
+      - name: Validate Snowflake connection settings
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$DBT_PROJECT_PROFILES_DIR"
+
+          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV || true
+
+          echo "Runner name: ${RUNNER_NAME:-unknown}"
+          echo "Hostname: $(hostname)"
+          echo "Expected dev runner: dawapdbtsnowflake"
+          if [ "${RUNNER_NAME:-}" != "dawapdbtsnowflake" ]; then
+            echo "ERROR: dev CI must run on dawapdbtsnowflake, got ${RUNNER_NAME:-unknown}"
+            exit 1
+          fi
+
+          echo "Deploy environment: ${DEPLOY_ENV}"
+          echo "dbt target: ${DBT_SNOWFLAKE_TARGET}"
+          echo "Snowflake account (dbt): ${SNOWFLAKE_ACCOUNT}"
+          echo "Snowflake host: ${SNOWFLAKE_HOST}"
+          echo "Snowflake user: ${{ secrets.DBT_SNOWFLAKE_USER }}"
+          echo "Role: ${SNOWFLAKE_ROLE}"
+          echo "Warehouse: ${SNOWFLAKE_WAREHOUSE}"
+          echo "Database: ${SNOWFLAKE_DATABASE}"
+          echo "Schema: ${SNOWFLAKE_SCHEMA}"
+          echo "Private key file: ${SNOWFLAKE_PRIVATE_KEY_PATH}"
+          echo "Public key fingerprint: $(openssl pkey -in "${SNOWFLAKE_PRIVATE_KEY_PATH}" -pubout -outform DER 2>/dev/null | openssl sha256 | awk '{print $2}')"
+
+          if [ -n "${SNOWFLAKE_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: SNOWFLAKE_PRIVATE_KEY is still set in the environment — unset it or remove from GitHub secrets/env injection"
+            exit 1
+          fi
+
+          echo "Checking DNS for ${SNOWFLAKE_HOST}..."
+          if ! getent hosts "${SNOWFLAKE_HOST}" >/dev/null 2>&1; then
+            echo "WARNING: DNS lookup failed for ${SNOWFLAKE_HOST} — runner may not reach Snowflake Private Link"
+          else
+            echo "DNS OK for ${SNOWFLAKE_HOST}"
+            getent hosts "${SNOWFLAKE_HOST}"
+          fi
+
+          echo "Testing TCP/HTTPS to ${SNOWFLAKE_HOST}:443..."
+          if ! timeout 10 bash -c "echo >/dev/tcp/${SNOWFLAKE_HOST}/443" 2>/dev/null; then
+            echo "WARNING: TCP connect to ${SNOWFLAKE_HOST}:443 failed from this runner"
+          else
+            echo "TCP connect to ${SNOWFLAKE_HOST}:443 OK"
+          fi
+
+      - name: Create dbt profile
+        shell: bash
+        env:
+          DBT_SNOWFLAKE_USER: ${{ secrets.DBT_SNOWFLAKE_USER }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DBT_PROFILES_DIR"
 
           "$DBT_PYTHON" - <<'PY'
           import os
 
-          target = os.environ["DBT_TARGET"]
+          target = os.environ["DBT_SNOWFLAKE_TARGET"]
           profile = f"""transformation:
             target: {target}
             outputs:
               {target}:
                 type: snowflake
                 account: "{os.environ["SNOWFLAKE_ACCOUNT"]}"
-                user: "{os.environ["SNOWFLAKE_USER"]}"
+                user: "{os.environ["DBT_SNOWFLAKE_USER"]}"
                 role: {os.environ["SNOWFLAKE_ROLE"]}
                 database: {os.environ["SNOWFLAKE_DATABASE"]}
                 warehouse: {os.environ["SNOWFLAKE_WAREHOUSE"]}
@@ -602,23 +394,34 @@ jobs:
                 client_session_keep_alive: false
           """
 
-          path = os.path.join(os.environ["DBT_PROJECT_PROFILES_DIR"], "profiles.yml")
+          path = os.path.join(os.environ["DBT_PROFILES_DIR"], "profiles.yml")
           with open(path, "w", encoding="utf-8") as fh:
               fh.write(profile)
           print(f"Wrote dbt profile to {path}")
+          print(f"Snowflake account: {os.environ['SNOWFLAKE_ACCOUNT']}")
+          print(f"Snowflake user: {os.environ['DBT_SNOWFLAKE_USER']}")
           PY
 
-          chmod 600 "$DBT_PROJECT_PROFILES_DIR/profiles.yml"
-          echo "Created profiles.yml for target ${DBT_TARGET} (account set)"
+          chmod 600 "$DBT_PROFILES_DIR/profiles.yml"
+
+      - name: Patch dbt_project.yml for CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          DBT_PROJECT_YML="$PROJECT_DIR/dbt_project.yml"
+          if [ -f "$DBT_PROJECT_YML" ] && grep -q '^analysis-paths:' "$DBT_PROJECT_YML"; then
+            cp "$DBT_PROJECT_YML" "$RUNNER_TEMP/dbt_project.yml.bak"
+            sed -i 's/^analysis-paths:.*/analysis-paths: []  # stripped for CI/' "$DBT_PROJECT_YML"
+          fi
 
       - name: Run dbt deps
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          dbt deps --target "$DBT_TARGET"
+          dbt deps --target "$DBT_SNOWFLAKE_TARGET"
 
-      - name: Prepare deploy source
+      - name: Strip analyses from project
         shell: bash
         run: |
           set -euo pipefail
@@ -627,288 +430,38 @@ jobs:
           rm -rf "$ANALYSES_BACKUP_ROOT"
           mkdir -p "$ANALYSES_BACKUP_ROOT"
 
-          # Snowflake DBT PROJECT deploy cannot bundle analysis SQL — strip all analyses/ dirs
-          mapfile -t ANALYSES_DIRS < <(find "$PROJECT_DIR" -type d -name analyses 2>/dev/null | sort -r)
-          if [ "${#ANALYSES_DIRS[@]}" -gt 0 ]; then
-            for dir in "${ANALYSES_DIRS[@]}"; do
+          if [ "${DBT_STRIP_ANALYSES:-true}" = "true" ]; then
+            mapfile -t ANALYSES_DIRS < <(find "$PROJECT_DIR" -type d -name analyses 2>/dev/null | sort -r)
+            for dir in "${ANALYSES_DIRS[@]:-}"; do
               rel="${dir#${PROJECT_DIR}/}"
               safe_name="${rel//\//__}"
-              echo "Stripping analyses dir: $dir -> $ANALYSES_BACKUP_ROOT/$safe_name"
+              echo "Stripping analyses dir: $dir"
               mv "$dir" "$ANALYSES_BACKUP_ROOT/$safe_name"
             done
-          else
-            echo "No analyses/ directories found under $PROJECT_DIR"
           fi
 
-          if [ -f "$PROJECT_DIR/dbt_project.yml" ] && grep -q '^analysis-paths:' "$PROJECT_DIR/dbt_project.yml"; then
-            cp "$PROJECT_DIR/dbt_project.yml" "$RUNNER_TEMP/dbt_project.yml.bak"
-            sed -i 's/^analysis-paths:.*/analysis-paths: []  # stripped for CD/' "$PROJECT_DIR/dbt_project.yml"
-          fi
+      - name: Run dbt debug
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV || true
+          dbt debug --target "$DBT_SNOWFLAKE_TARGET"
 
-          REMAINING=$(find "$PROJECT_DIR" -path "*/analyses/*.sql" 2>/dev/null || true)
-          if [ -n "$REMAINING" ]; then
-            echo "ERROR: analysis SQL files still in deploy bundle:"
-            echo "$REMAINING"
-            exit 1
-          fi
-          echo "Deploy bundle OK — no analysis SQL files"
-
-      - name: Run dbt parse (pre-deploy compile gate)
+      - name: Run dbt parse (compile gate)
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
           # dbt parse does not support --exclude; analyses are stripped before this step
-          dbt parse --target "$DBT_TARGET"
-
-      - name: Test Snowflake CLI connection
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # Do not let a PEM env var override --private-key-file (breaks Snow CLI auth)
-          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV SNOWFLAKE_PRIVATE_KEY_PROD || true
-
-          echo "Runner user: $(whoami)"
-          echo "Runner name: ${RUNNER_NAME:-unknown}"
-          echo "Hostname: $(hostname)"
-          echo "Expected runners: dev=dawapdbtsnowflake (label dev); preprod/prod=prod runner (label prod)"
-          if [ "${DEPLOY_ENV}" = "dev" ] && [ "${RUNNER_NAME:-}" != "dawapdbtsnowflake" ]; then
-            echo "ERROR: dev deploy must run on dawapdbtsnowflake, got ${RUNNER_NAME:-unknown}"
-            exit 1
-          fi
-          echo "DEPLOY_ENV=${DEPLOY_ENV}"
-          echo "SNOWFLAKE_ACCOUNT=${SNOWFLAKE_ACCOUNT}"
-          echo "SNOWFLAKE_HOST=${SNOWFLAKE_HOST}"
-          echo "SNOWFLAKE_USER=${SNOWFLAKE_USER}"
-          echo "SNOWFLAKE_ROLE=${SNOWFLAKE_ROLE}"
-          echo "SNOWFLAKE_WAREHOUSE=${SNOWFLAKE_WAREHOUSE}"
-          echo "Private key file: ${SNOWFLAKE_PRIVATE_KEY_PATH}"
-          echo "Public key fingerprint: $(openssl pkey -in "${SNOWFLAKE_PRIVATE_KEY_PATH}" -pubout -outform DER 2>/dev/null | openssl sha256 | awk '{print $2}')"
-          echo "Snow CLI: $("$SNOW_CLI" --version 2>&1 | head -1)"
-
-          if [ -n "${SNOWFLAKE_PRIVATE_KEY:-}" ]; then
-            echo "ERROR: SNOWFLAKE_PRIVATE_KEY is still set in the environment — unset it or remove from GitHub secrets/env injection"
-            exit 1
-          fi
-
-          if [ "${SNOWFLAKE_USER}" != "dbt_user" ]; then
-            echo "WARNING: SNOWFLAKE_USER is '${SNOWFLAKE_USER}' — dev JWT auth expects dbt_user (check DBT_SNOWFLAKE_USER in GitHub dev environment secrets)"
-          fi
-
-          echo "Checking DNS for ${SNOWFLAKE_HOST}..."
-          if ! getent hosts "${SNOWFLAKE_HOST}" >/dev/null 2>&1; then
-            echo "ERROR: DNS lookup failed for ${SNOWFLAKE_HOST}"
-            echo "Runner cannot resolve Snowflake Private Link host"
-            exit 1
-          fi
-          getent hosts "${SNOWFLAKE_HOST}"
-
-          echo "Testing TCP/HTTPS to ${SNOWFLAKE_HOST}:443..."
-          if ! timeout 10 bash -c "echo >/dev/tcp/${SNOWFLAKE_HOST}/443" 2>/dev/null; then
-            echo "WARNING: TCP connect to ${SNOWFLAKE_HOST}:443 failed from this runner"
-            echo "This job may be on a different host than your manual EC2 test — check Runner name above"
-          else
-            echo "TCP connect to ${SNOWFLAKE_HOST}:443 OK"
-          fi
-
-          "$SNOW_CLI" connection test \
-            --temporary-connection \
-            --account "$SNOWFLAKE_ACCOUNT" \
-            --host "$SNOWFLAKE_HOST" \
-            --user "$SNOWFLAKE_USER" \
-            --authenticator SNOWFLAKE_JWT \
-            --private-key-file "$SNOWFLAKE_PRIVATE_KEY_PATH" \
-            --database "$SNOWFLAKE_DATABASE" \
-            --schema "$SNOWFLAKE_SCHEMA" \
-            --role "$SNOWFLAKE_ROLE" \
-            --warehouse "$SNOWFLAKE_WAREHOUSE"
-
-      - name: Deploy DBT PROJECT object
-        id: deploy
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset SNOWFLAKE_PRIVATE_KEY SNOWFLAKE_PRIVATE_KEY_DEV SNOWFLAKE_PRIVATE_KEY_PROD || true
-          echo "Deploying to ${DEPLOY_ENV} (${SNOWFLAKE_DATABASE}.${SNOWFLAKE_SCHEMA})"
-
-          "$SNOW_CLI" dbt deploy "$SNOWFLAKE_DBT_PROJECT_NAME" \
-            --source "$PROJECT_DIR" \
-            --profiles-dir "$DBT_PROJECT_PROFILES_DIR" \
-            --default-target "$DBT_TARGET" \
-            --dbt-version "$DBT_VERSION" \
-            --temporary-connection \
-            --account "$SNOWFLAKE_ACCOUNT" \
-            --host "$SNOWFLAKE_HOST" \
-            --user "$SNOWFLAKE_USER" \
-            --authenticator SNOWFLAKE_JWT \
-            --private-key-file "$SNOWFLAKE_PRIVATE_KEY_PATH" \
-            --database "$SNOWFLAKE_DATABASE" \
-            --schema "$SNOWFLAKE_SCHEMA" \
-            --role "$SNOWFLAKE_ROLE" \
-            --warehouse "$SNOWFLAKE_WAREHOUSE" \
-            --force
-
-      - name: Execute deployed DBT PROJECT (phased build)
-        id: dbt-build
-        if: ${{ github.event_name == 'push' || inputs.run_build }}
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          set -euo pipefail
-
-          persist_manifest() {
-            mkdir -p "${MANIFEST_ROOT}/${DEPLOY_ENV}"
-            dbt compile --target "$DBT_TARGET"
-            cp target/manifest.json "${MANIFEST_ROOT}/${DEPLOY_ENV}/manifest.json"
-            echo "Manifest saved to ${MANIFEST_ROOT}/${DEPLOY_ENV}/manifest.json"
-          }
-
-          EXCLUDE_ARGS=()
-          for selector in ${DBT_BUILD_EXCLUDE}; do
-            EXCLUDE_ARGS+=(--exclude "$selector")
-          done
-
-          if [ "${DBT_STATE_AVAILABLE}" = "true" ]; then
-            echo "Build mode: state:modified+ (baseline manifest present)"
-            echo "State dir: ${DBT_STATE_DIR}"
-            ls -la "${DBT_STATE_DIR}" || true
-
-            dbt ls --select state:modified+ --state "${DBT_STATE_DIR}" --target "$DBT_TARGET" || true
-
-            dbt build \
-              --target "$DBT_TARGET" \
-              --select state:modified+ \
-              --state "${DBT_STATE_DIR}" \
-              --fail-fast \
-              "${EXCLUDE_ARGS[@]}"
-            persist_manifest
-          else
-            echo "Build mode: bootstrap phased (staging → marts)"
-
-            dbt build \
-              --target "$DBT_TARGET" \
-              --select path:models/staging \
-              --fail-fast \
-              "${EXCLUDE_ARGS[@]}"
-            persist_manifest
-
-            dbt build \
-              --target "$DBT_TARGET" \
-              --select path:models/marts \
-              --fail-fast \
-              "${EXCLUDE_ARGS[@]}"
-            persist_manifest
-          fi
-
-      - name: Compile dbt manifest for CI state comparison
-        if: always() && steps.deploy.outcome == 'success'
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          EXCLUDE_ARGS=()
-          for selector in ${DBT_BUILD_EXCLUDE}; do
-            EXCLUDE_ARGS+=(--exclude "$selector")
-          done
-          dbt compile --target "$DBT_TARGET" "${EXCLUDE_ARGS[@]}" || true
-
-      - name: Persist manifest for next deployment
-        if: steps.dbt-build.outcome == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          STATE_DIR="${MANIFEST_ROOT}/${DEPLOY_ENV}"
-          mkdir -p "${STATE_DIR}"
-
-          if [ ! -f "transformation/target/manifest.json" ]; then
-            echo "ERROR: transformation/target/manifest.json missing after build"
-            exit 1
-          fi
-
-          cp transformation/target/manifest.json "${STATE_DIR}/manifest.json"
-
-          LEGACY_DIR="${HOME}/.dbt-state/${DEPLOY_ENV}"
-          mkdir -p "${LEGACY_DIR}"
-          cp transformation/target/manifest.json "${LEGACY_DIR}/manifest.json"
-
-          echo "Manifest saved to ${STATE_DIR}/manifest.json ($(wc -c < "${STATE_DIR}/manifest.json") bytes)"
-
-      - name: Upload dbt manifest artifact
-        if: steps.dbt-build.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: dbt-manifest-${{ env.DEPLOY_ENV }}
-          path: transformation/target/manifest.json
-          retention-days: 90
-          if-no-files-found: error
-          overwrite: true
-
-      - name: Deployment summary
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "## dbt CD summary"
-            echo "| Setting | Value |"
-            echo "|---|---|"
-            echo "| Environment | ${DEPLOY_ENV} |"
-            echo "| dbt target | ${DBT_TARGET} |"
-            echo "| Deploy | ${{ steps.deploy.outcome }} |"
-            echo "| Build | ${{ steps.dbt-build.outcome || 'skipped' }} |"
-            echo "| Build allow failure | ${DBT_BUILD_ALLOW_FAILURE} |"
-            echo "| Git SHA | ${GITHUB_SHA} |"
-            echo "| Git ref | ${GIT_REF} |"
-            echo "| Manifest root | ${MANIFEST_ROOT}/${DEPLOY_ENV} |"
-            echo "| Build mode | ${DBT_BUILD_MODE:-unknown} |"
-            echo "| State available | ${DBT_STATE_AVAILABLE:-unknown} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Set preprod CD commit status (success)
-        if: >-
-          success()
-          && env.DEPLOY_ENV == 'preprod'
-          && github.ref == 'refs/heads/staging'
-          && steps.dbt-build.outcome == 'success'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-            await github.rest.repos.createCommitStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              sha: context.sha,
-              state: 'success',
-              context: process.env.PREPROD_COMMIT_STATUS_CONTEXT,
-              description: 'PREPROD deploy and dbt build succeeded — eligible for main',
-              target_url: runUrl
-            });
-
-      - name: Set preprod CD commit status (failure)
-        if: >-
-          failure()
-          && github.ref == 'refs/heads/staging'
-          && (github.event_name == 'push' || inputs.target_env == 'preprod')
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-            await github.rest.repos.createCommitStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              sha: context.sha,
-              state: 'failure',
-              context: process.env.PREPROD_COMMIT_STATUS_CONTEXT,
-              description: 'PREPROD CD failed — merge to main blocked',
-              target_url: runUrl
-            });
+          dbt parse --target "$DBT_SNOWFLAKE_TARGET"
 
       - name: Cleanup
         if: always()
         shell: bash
         run: |
           rm -rf "${RUNNER_TEMP}/pip-tmp" || true
-          rm -f "$SNOWFLAKE_PRIVATE_KEY_PATH" || true
-          rm -rf "$RUNNER_TEMP/snow-cli-venv" || true
+          rm -rf "$HOME/.cache/pip" || true
+          rm -rf "$RUNNER_TEMP/dbt-analyses-backup" || true
           rm -rf "$RUNNER_TEMP/dbt-venv" || true
+          rm -f "${SNOWFLAKE_PRIVATE_KEY_PATH:-}" || true

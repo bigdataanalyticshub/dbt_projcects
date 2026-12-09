@@ -32,9 +32,9 @@ permissions:
 env:
   PROJECT_DIR: transformation
   # dbt-core version for `snow dbt deploy --dbt-version` (Snowflake DBT PROJECT object)
-  DBT_VERSION: "1.10.15"
-  # dbt-snowflake adapter on PyPI (latest 1.10.x)
-  DBT_SNOWFLAKE_VERSION: "1.10.8"
+  DBT_VERSION: "1.12.3"
+  # dbt-snowflake adapter on PyPI, same minor as dbt-core
+  DBT_SNOWFLAKE_VERSION: "1.12.3"
   SNOWFLAKE_DBT_PROJECT_NAME: DATAWAREHOUSE
 
   # Pin Snow CLI for reproducible deploys (override via repo variable if needed)
@@ -137,10 +137,9 @@ jobs:
           elif DBT_PYTHON="$(find_python_311 python3.11 python3.12 python3.13 /usr/bin/python3.11)"; then
             echo "Found system Python: ${DBT_PYTHON}"
             DBT_VENV="${RUNNER_TEMP}/dbt-venv"
-            if [ ! -x "${DBT_VENV}/bin/python" ]; then
-              echo "Creating dbt venv at ${DBT_VENV}..."
-              "${DBT_PYTHON}" -m venv "${DBT_VENV}"
-            fi
+            rm -rf "${DBT_VENV}"
+            echo "Creating dbt venv at ${DBT_VENV}..."
+            "${DBT_PYTHON}" -m venv "${DBT_VENV}"
             DBT_PYTHON="${DBT_VENV}/bin/python"
           else
             echo "ERROR: Python 3.11+ not found for user $(whoami)"
@@ -149,7 +148,11 @@ jobs:
           fi
 
           "${DBT_PYTHON}" -m pip install --upgrade pip setuptools wheel
-          "${DBT_PYTHON}" -m pip install "dbt-snowflake==${DBT_SNOWFLAKE_VERSION}"
+          # Pin both. dbt-snowflake depends on dbt-core<2.0,>=1.10.0rc0;
+          # the rc0 specifier lets pip pick prereleases such as 1.13.0b1.
+          "${DBT_PYTHON}" -m pip install --no-cache-dir \
+            "dbt-core==${DBT_VERSION}" \
+            "dbt-snowflake==${DBT_SNOWFLAKE_VERSION}"
 
           {
             echo "DBT_PYTHON=${DBT_PYTHON}"
@@ -447,10 +450,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$DBT_PYTHON" --version | grep -qE 'Python 3\.(1[1-9]|[2-9][0-9])'
+          "$DBT_PYTHON" --version
+          "$DBT_PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
           command -v dbt
-          dbt --version
-          dbt --version | grep -q "${DBT_SNOWFLAKE_VERSION}"
+
+          # Capture full output first. `grep -q` closes the pipe early; dbt 1.13+
+          # then raises BrokenPipeError on the v2 announcement (exit 120).
+          DBT_VER_OUT="$(dbt --version)"
+          printf '%s\n' "${DBT_VER_OUT}"
+          echo "${DBT_VER_OUT}" | grep -F "installed: ${DBT_VERSION}" >/dev/null
+          echo "${DBT_VER_OUT}" | grep -F "snowflake: ${DBT_SNOWFLAKE_VERSION}" >/dev/null
 
       - name: Install Snowflake CLI (isolated venv)
         shell: bash
@@ -780,7 +789,6 @@ jobs:
               --target "$DBT_TARGET" \
               --select state:modified+ \
               --state "${DBT_STATE_DIR}" \
-              --fail-fast \
               "${EXCLUDE_ARGS[@]}"
             persist_manifest
           else
@@ -789,14 +797,12 @@ jobs:
             dbt build \
               --target "$DBT_TARGET" \
               --select path:models/staging \
-              --fail-fast \
               "${EXCLUDE_ARGS[@]}"
             persist_manifest
 
             dbt build \
               --target "$DBT_TARGET" \
               --select path:models/marts \
-              --fail-fast \
               "${EXCLUDE_ARGS[@]}"
             persist_manifest
           fi

@@ -275,7 +275,7 @@ snow dbt deploy DATAWAREHOUSE \
   --source transformation \
   --profiles-dir "$DBT_PROFILES_DIR" \
   --default-target preprod \
-  --dbt-version 1.10.15 \
+  --dbt-version 1.12.3 \
   --force
 
 # Execute (Snowflake, async — no GitHub wait)
@@ -697,7 +697,7 @@ Configure **GitHub Environments** (`dev`, `preprod`, `prod`) for secrets scoping
 
 1. **Deploy ≠ Execute** — always separate.
 2. **One DBT PROJECT per logical env** with strict target/database separation.
-3. **Pin `dbt-version`** in deploy (`DBT_VERSION: 1.10.15`).
+3. **Pin `dbt-version`** in deploy (`DBT_VERSION: 1.12.3`).
 4. **Strip `analyses/`** before deploy (Snowflake DBT PROJECT cannot bundle analysis SQL).
 5. **Never commit secrets** — generate `profiles.yml` per run from GitHub secrets.
 6. **Use `CTS_OPS`** for production deploy and execute.

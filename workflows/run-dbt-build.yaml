@@ -48,7 +48,8 @@ permissions:
 
 env:
   PROJECT_DIR: transformation
-  DBT_SNOWFLAKE_VERSION: "1.10.8"
+  DBT_VERSION: "1.12.3"
+  DBT_SNOWFLAKE_VERSION: "1.12.3"
   DBT_BUILD_EXCLUDE: "path:analyses"
   SNOWFLAKE_ROLE: CTS_OPS
 
@@ -186,7 +187,7 @@ jobs:
           fi
 
           "${DBT_PYTHON}" -m pip install --upgrade pip setuptools wheel
-          "${DBT_PYTHON}" -m pip install "dbt-snowflake==${DBT_SNOWFLAKE_VERSION}"
+          "${DBT_PYTHON}" -m pip install --no-cache-dir "dbt-core==${DBT_VERSION}" "dbt-snowflake==${DBT_SNOWFLAKE_VERSION}"
 
           {
             echo "DBT_PYTHON=${DBT_PYTHON}"
